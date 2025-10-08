@@ -330,36 +330,75 @@ psoDesc.SampleDesc.Count = 1;
 g_device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&g_pipelineState));
 
 // --- 7.D. CREAR Y SUBIR LOS DATOS DEL TRIÁNGULO ---
-// Definimos la geometría de nuestro triángulo (posición y color).
+
+// Definimos la geometría en la CPU.
 Vertex triangleVertices[] =
 {
-    { { 0.0f, 0.5f, 0.0f }, { 1.0f, 0.0f, 0.0f, 1.0f } },   // Vértice superior (Rojo)
-    { { 0.5f, -0.5f, 0.0f }, { 0.0f, 1.0f, 0.0f, 1.0f } },  // Vértice inferior derecho (Verde)
-    { { -0.5f, -0.5f, 0.0f }, { 0.0f, 0.0f, 1.0f, 1.0f } } // Vértice inferior izquierdo (Azul)
+    { { 0.0f, 0.5f, 0.0f }, { 1.0f, 0.0f, 0.0f, 1.0f } },
+    { { 0.5f, -0.5f, 0.0f }, { 0.0f, 1.0f, 0.0f, 1.0f } },
+    { { -0.5f, -0.5f, 0.0f }, { 0.0f, 0.0f, 1.0f, 1.0f } }
 };
 {
     const UINT vertexBufferSize = sizeof(triangleVertices);
 
-    // Creamos un búfer en la GPU. Usamos un HEAP de tipo UPLOAD, que es accesible
-    // tanto por la CPU como por la GPU, ideal para inicializar datos.
-    auto heapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
+    // --- PASO 1: Crear el VertexBuffer final en un DEFAULT HEAP ---
+    // Este búfer vivirá en la memoria rápida de la GPU.
+    auto defaultHeapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
     auto bufferDesc = CD3DX12_RESOURCE_DESC::Buffer(vertexBufferSize);
     g_device->CreateCommittedResource(
-        &heapProps,
+        &defaultHeapProps,
         D3D12_HEAP_FLAG_NONE,
         &bufferDesc,
-        D3D12_RESOURCE_STATE_GENERIC_READ,
+        D3D12_RESOURCE_STATE_COPY_DEST, // ¡Importante! El estado inicial es "destino de copia".
         nullptr,
         IID_PPV_ARGS(&g_vertexBuffer));
 
-    // Copiamos los datos de los vértices del triángulo al búfer de la GPU.
-    UINT8* pVertexDataBegin;
-    CD3DX12_RANGE readRange(0, 0); // No vamos a leer desde la CPU.
-    g_vertexBuffer->Map(0, &readRange, reinterpret_cast<void**>(&pVertexDataBegin));
-    memcpy(pVertexDataBegin, triangleVertices, sizeof(triangleVertices));
-    g_vertexBuffer->Unmap(0, nullptr);
+    // --- PASO 2: Crear un búfer de subida temporal en un UPLOAD HEAP ---
+    ComPtr<ID3D12Resource> uploadBuffer;
+    auto uploadHeapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
+    g_device->CreateCommittedResource(
+        &uploadHeapProps,
+        D3D12_HEAP_FLAG_NONE,
+        &bufferDesc, // Usamos la misma descripción de tamaño.
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+        nullptr,
+        IID_PPV_ARGS(&uploadBuffer));
 
-    // Creamos la "vista" del búfer de vértices.
+    // --- PASO 3: Copiar los datos de la CPU al búfer de subida ---
+    UINT8* pVertexDataBegin;
+    CD3DX12_RANGE readRange(0, 0);
+    uploadBuffer->Map(0, &readRange, reinterpret_cast<void**>(&pVertexDataBegin));
+    memcpy(pVertexDataBegin, triangleVertices, sizeof(triangleVertices));
+    uploadBuffer->Unmap(0, nullptr);
+
+    // Crea un allocator y una lista de comandos solo para esta tarea de inicialización.
+    ComPtr<ID3D12CommandAllocator> tempCommandAllocator;
+    g_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&tempCommandAllocator));
+    ComPtr<ID3D12GraphicsCommandList> tempCommandList;
+    g_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, tempCommandAllocator.Get(), nullptr, IID_PPV_ARGS(&tempCommandList));
+
+    // Graba los comandos de copia y barrera en la lista TEMPORAL.
+    tempCommandList->CopyBufferRegion(g_vertexBuffer.Get(), 0, uploadBuffer.Get(), 0, vertexBufferSize);
+    auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(g_vertexBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+    tempCommandList->ResourceBarrier(1, &barrier);
+    // Cierra y ejecuta la lista TEMPORAL.
+    tempCommandList->Close();
+    ID3D12CommandList* ppCommandLists[] = { tempCommandList.Get() };
+    g_commandQueue->ExecuteCommandLists(_countof(ppCommandLists), ppCommandLists);
+    // --- PASO 7: Espera de forma SÍNCRONA ---
+    // Crea un fence local solo para esta espera.
+    ComPtr<ID3D12Fence> tempFence;
+    g_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&tempFence));
+    HANDLE tempEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+    // Señala la cola y espera.
+    g_commandQueue->Signal(tempFence.Get(), 1);
+    tempFence->SetEventOnCompletion(1, tempEvent);
+    WaitForSingleObject(tempEvent, INFINITE);
+    CloseHandle(tempEvent);
+    // Ahora estamos 100% seguros de que la copia en la GPU ha terminado.
+    // Los ComPtr de uploadBuffer, tempCommandAllocator, tempCommandList y tempFence se liberarán
+    // automáticamente al salir de este bloque de código.
+    // Finalmente, creamos la vista del búfer de vértices.
     g_vertexBufferView.BufferLocation = g_vertexBuffer->GetGPUVirtualAddress();
     g_vertexBufferView.StrideInBytes = sizeof(Vertex);
     g_vertexBufferView.SizeInBytes = vertexBufferSize;
@@ -425,7 +464,7 @@ void Render()
     // --- NUEVO: CALCULAR LA MATRIZ WVP ---
     // Matriz de Mundo: rotamos el triángulo con el tiempo.
     static float angle = 0.0f;
-    angle += 0.001f; // Pequeño incremento en cada fotograma
+    angle += 0.01f; // Pequeño incremento en cada fotograma
     XMMATRIX worldMatrix = XMMatrixRotationY(angle);
     // Matriz de Vista: la cámara está en (0, 0, -5) mirando al origen.
     XMVECTOR eye = { 0.0f, 0.0f, -5.0f, 0.0f };
