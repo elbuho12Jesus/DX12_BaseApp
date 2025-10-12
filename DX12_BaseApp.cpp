@@ -39,55 +39,81 @@ ComPtr<ID3D12PipelineState> g_pipelineState;
 ComPtr<ID3D12Resource> g_vertexBuffer;
 D3D12_VERTEX_BUFFER_VIEW g_vertexBufferView;
 
+ComPtr<ID3D12Resource> g_indexBuffer;
+D3D12_INDEX_BUFFER_VIEW g_indexBufferView;
+
+// -- En tus declaraciones globales --
+ComPtr<ID3D12DescriptorHeap> g_dsvHeap;
+ComPtr<ID3D12Resource> g_depthStencilBuffer;
+
 ComPtr<ID3D12Resource> g_constantBuffer;
 UINT8* g_pCbvDataBegin = nullptr; // Puntero para la actualización
 // --- fin Objetos Globales Direct12 ---
 // Estructura para definir un vértice. Cada vértice tiene posición y color.
+// En la sección de declaraciones globales
 struct Vertex
 {
-    float position[3]; // Posición en 3D (X, Y, Z)
-    float color[4];    // Color (R, G, B, A)
+    XMFLOAT3 position;
+    XMFLOAT3 normal; // ¡NUEVO!
 };
 
-// El Input Layout describe a la GPU cómo leer la estructura 'Vertex'
-// desde el búfer de vértices.
 D3D12_INPUT_ELEMENT_DESC g_inputElementDescs[] =
 {
     { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
-    { "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 3*sizeof(float), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}
+    { "NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, sizeof(XMFLOAT3), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 } // ¡NUEVO! Empieza 12 bytes después.
+};
+struct SceneConstants
+{
+    XMMATRIX WorldViewProj;
+    XMMATRIX World;
 };
 // Código de los Shaders en HLSL
 const char* shaderCode = R"(
-    // Declaramos un Búfer de Constantes. 'b0' indica que se enlazará
-    // al primer registro de búferes de constantes.
-    cbuffer ObjectConstants : register(b0)
+    cbuffer SceneConstants : register(b0)
     {
-        float4x4 g_WorldViewProj; // Nuestra matriz WVP de 4x4
+        float4x4 g_WorldViewProj;
+        float4x4 g_World;
     };
 
-    struct PSInput
+    struct VS_INPUT
     {
-        float4 position : SV_POSITION;
-        float4 color : COLOR;
+        float4 position : POSITION;
+        float3 normal   : NORMAL;
     };
 
-    // El Vertex Shader ahora transforma la posición
-    PSInput VSMain(float4 position : POSITION, float4 color : COLOR)
+    struct PS_INPUT
     {
-        PSInput result;
+        float4 position     : SV_POSITION;
+        float3 normal_World : NORMAL;
+    };
 
-        // Multiplicamos la posición del vértice por la matriz WVP.
-        // La función 'mul' es para la multiplicación de matrices.
-        result.position = mul(position, g_WorldViewProj);
-
-        result.color = color;
-        return result;
+    PS_INPUT VSMain(VS_INPUT input)
+    {
+        PS_INPUT output;
+        output.position = mul(input.position, g_WorldViewProj);
+        // Transformamos la normal al espacio del mundo
+        output.normal_World = mul(input.normal, (float3x3)g_World);
+        return output;
     }
 
-    // El Pixel Shader no cambia.
-    float4 PSMain(PSInput input) : SV_TARGET
+    float4 PSMain(PS_INPUT input) : SV_TARGET
     {
-        return input.color;
+        // Vector de dirección de luz (fijo)
+        float3 lightDir = normalize(float3(1.0, 1.0, -1.0));
+
+        // Normalizamos la normal interpolada
+        float3 normal = normalize(input.normal_World);
+        
+        // Calculamos el factor difuso
+        float diffuseFactor = saturate(dot(lightDir, normal));
+        
+        // Añadimos una luz ambiental mínima
+        float ambient = 0.2f;
+        float totalFactor = ambient + diffuseFactor;
+
+        // Color base del objeto y color final
+        float3 objectColor = float3(0.8, 0.8, 0.8);
+        return float4(objectColor * totalFactor, 1.0);
     }
 )";
 // Prototipos de nuestras nuevas funciones
@@ -274,7 +300,39 @@ g_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_commandAllocato
 g_commandList->Close(); // Cerramos la lista, estará lista para ser reseteada y grabar comandos.
 
 // --- NUEVO: SECCIÓN DE PIPELINE PARA EL TRIÁNGULO ---
+// --- NUEVO: CREAR EL HEAP Y EL BÚFER DE PROFUNDIDAD (DSV) ---
 
+// 1. Crear el Descriptor Heap para el DSV
+D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc = {};
+dsvHeapDesc.NumDescriptors = 1;
+dsvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+dsvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+g_device->CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(&g_dsvHeap));
+
+// 2. Crear el recurso del Búfer de Profundidad
+D3D12_CLEAR_VALUE depthOptimizedClearValue = {};
+depthOptimizedClearValue.Format = DXGI_FORMAT_D32_FLOAT;
+depthOptimizedClearValue.DepthStencil.Depth = 1.0f; // Valor de limpieza inicial
+depthOptimizedClearValue.DepthStencil.Stencil = 0;
+
+auto heapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+auto resourceDesc = CD3DX12_RESOURCE_DESC::Tex2D(
+    DXGI_FORMAT_D32_FLOAT, // Formato del búfer
+    1280, 720,              // Ancho y alto (debe coincidir con la swap chain)
+    1, 0, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+
+g_device->CreateCommittedResource(
+    &heapProps,
+    D3D12_HEAP_FLAG_NONE,
+    &resourceDesc,
+    D3D12_RESOURCE_STATE_DEPTH_WRITE, // Estado inicial: listo para que se escriba en él
+    &depthOptimizedClearValue,
+    IID_PPV_ARGS(&g_depthStencilBuffer));
+
+// 3. Crear la Vista del Búfer de Profundidad (DSV)
+g_device->CreateDepthStencilView(g_depthStencilBuffer.Get(), nullptr, g_dsvHeap->GetCPUDescriptorHandleForHeapStart());
+
+// --- Fin de la sección nueva ---
  // --- 7.A. CREAR LA ROOT SIGNATURE ---
 // Describimos el parámetro raíz. En la ranura 0 enlazaremos una Vista de Búfer de Constantes (CBV)
 // que corresponde al register(b0) en HLSL.
@@ -320,7 +378,11 @@ psoDesc.VS = CD3DX12_SHADER_BYTECODE(vertexShader.Get());
 psoDesc.PS = CD3DX12_SHADER_BYTECODE(pixelShader.Get());
 psoDesc.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
 psoDesc.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
-psoDesc.DepthStencilState.DepthEnable = FALSE;
+// En InitD3D, en la descripción del PSO
+psoDesc.DepthStencilState.DepthEnable = TRUE; // ¡CAMBIO!
+psoDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+psoDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+psoDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT; // Formato del nuevo búfer
 psoDesc.DepthStencilState.StencilEnable = FALSE;
 psoDesc.SampleMask = UINT_MAX;
 psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
@@ -332,14 +394,79 @@ g_device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&g_pipelineState));
 // --- 7.D. CREAR Y SUBIR LOS DATOS DEL TRIÁNGULO ---
 
 // Definimos la geometría en la CPU.
-Vertex triangleVertices[] =
+// Definimos los 24 vértices del cubo (4 por cara)
+// --- En InitD3D, en la sección de creación del VertexBuffer ---
+
+// Definimos los 24 vértices del cubo (4 por cara, 6 caras)
+Vertex cubeVertices[] =
 {
-    { { 0.0f, 0.5f, 0.0f }, { 1.0f, 0.0f, 0.0f, 1.0f } },
-    { { 0.5f, -0.5f, 0.0f }, { 0.0f, 1.0f, 0.0f, 1.0f } },
-    { { -0.5f, -0.5f, 0.0f }, { 0.0f, 0.0f, 1.0f, 1.0f } }
+    // CARA FRONTAL (Z = -1) - Normal (0, 0, -1)
+    { XMFLOAT3(-1.0f, -1.0f, -1.0f), XMFLOAT3(0.0f, 0.0f, -1.0f) }, // 0
+    { XMFLOAT3(-1.0f,  1.0f, -1.0f), XMFLOAT3(0.0f, 0.0f, -1.0f) }, // 1
+    { XMFLOAT3(1.0f,  1.0f, -1.0f), XMFLOAT3(0.0f, 0.0f, -1.0f) }, // 2
+    { XMFLOAT3(1.0f, -1.0f, -1.0f), XMFLOAT3(0.0f, 0.0f, -1.0f) }, // 3
+
+    // CARA TRASERA (Z = 1) - Normal (0, 0, 1)
+    { XMFLOAT3(-1.0f, -1.0f,  1.0f), XMFLOAT3(0.0f, 0.0f, 1.0f) }, // 4
+    { XMFLOAT3(1.0f, -1.0f,  1.0f), XMFLOAT3(0.0f, 0.0f, 1.0f) }, // 5
+    { XMFLOAT3(1.0f,  1.0f,  1.0f), XMFLOAT3(0.0f, 0.0f, 1.0f) }, // 6
+    { XMFLOAT3(-1.0f,  1.0f,  1.0f), XMFLOAT3(0.0f, 0.0f, 1.0f) }, // 7
+
+    // CARA SUPERIOR (Y = 1) - Normal (0, 1, 0)
+    { XMFLOAT3(-1.0f, 1.0f, -1.0f), XMFLOAT3(0.0f, 1.0f, 0.0f) }, // 8
+    { XMFLOAT3(-1.0f, 1.0f,  1.0f), XMFLOAT3(0.0f, 1.0f, 0.0f) }, // 9
+    { XMFLOAT3(1.0f, 1.0f,  1.0f), XMFLOAT3(0.0f, 1.0f, 0.0f) }, // 10
+    { XMFLOAT3(1.0f, 1.0f, -1.0f), XMFLOAT3(0.0f, 1.0f, 0.0f) }, // 11
+
+    // CARA INFERIOR (Y = -1) - Normal (0, -1, 0)
+    { XMFLOAT3(-1.0f, -1.0f, -1.0f), XMFLOAT3(0.0f, -1.0f, 0.0f) }, // 12
+    { XMFLOAT3(1.0f, -1.0f, -1.0f), XMFLOAT3(0.0f, -1.0f, 0.0f) }, // 13
+    { XMFLOAT3(1.0f, -1.0f,  1.0f), XMFLOAT3(0.0f, -1.0f, 0.0f) }, // 14
+    { XMFLOAT3(-1.0f, -1.0f,  1.0f), XMFLOAT3(0.0f, -1.0f, 0.0f) }, // 15
+
+    // CARA DERECHA (X = 1) - Normal (1, 0, 0)
+    { XMFLOAT3(1.0f, -1.0f, -1.0f), XMFLOAT3(1.0f, 0.0f, 0.0f) }, // 16
+    { XMFLOAT3(1.0f,  1.0f, -1.0f), XMFLOAT3(1.0f, 0.0f, 0.0f) }, // 17
+    { XMFLOAT3(1.0f,  1.0f,  1.0f), XMFLOAT3(1.0f, 0.0f, 0.0f) }, // 18
+    { XMFLOAT3(1.0f, -1.0f,  1.0f), XMFLOAT3(1.0f, 0.0f, 0.0f) }, // 19
+
+    // CARA IZQUIERDA (X = -1) - Normal (-1, 0, 0)
+    { XMFLOAT3(-1.0f, -1.0f, -1.0f), XMFLOAT3(-1.0f, 0.0f, 0.0f) }, // 20
+    { XMFLOAT3(-1.0f, -1.0f,  1.0f), XMFLOAT3(-1.0f, 0.0f, 0.0f) }, // 21
+    { XMFLOAT3(-1.0f,  1.0f,  1.0f), XMFLOAT3(-1.0f, 0.0f, 0.0f) }, // 22
+    { XMFLOAT3(-1.0f,  1.0f, -1.0f), XMFLOAT3(-1.0f, 0.0f, 0.0f) }  // 23
+};
+
+// Definimos los 36 índices para los 12 triángulos del cubo
+// Cada grupo de 3 índices forma un triángulo.
+WORD cubeIndices[] =
+{
+    // Cara Frontal
+    0, 1, 2,
+    0, 2, 3,
+
+    // Cara Trasera
+    4, 5, 6,
+    4, 6, 7,
+
+    // Cara Superior
+    8, 9, 10,
+    8, 10, 11,
+
+    // Cara Inferior
+    12, 13, 14,
+    12, 14, 15,
+
+    // Cara Derecha
+    16, 17, 18,
+    16, 18, 19,
+
+    // Cara Izquierda
+    20, 21, 22,
+    20, 22, 23
 };
 {
-    const UINT vertexBufferSize = sizeof(triangleVertices);
+    const UINT vertexBufferSize = sizeof(cubeVertices);
 
     // --- PASO 1: Crear el VertexBuffer final en un DEFAULT HEAP ---
     // Este búfer vivirá en la memoria rápida de la GPU.
@@ -352,7 +479,7 @@ Vertex triangleVertices[] =
         D3D12_RESOURCE_STATE_COPY_DEST, // ¡Importante! El estado inicial es "destino de copia".
         nullptr,
         IID_PPV_ARGS(&g_vertexBuffer));
-
+    
     // --- PASO 2: Crear un búfer de subida temporal en un UPLOAD HEAP ---
     ComPtr<ID3D12Resource> uploadBuffer;
     auto uploadHeapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
@@ -368,8 +495,33 @@ Vertex triangleVertices[] =
     UINT8* pVertexDataBegin;
     CD3DX12_RANGE readRange(0, 0);
     uploadBuffer->Map(0, &readRange, reinterpret_cast<void**>(&pVertexDataBegin));
-    memcpy(pVertexDataBegin, triangleVertices, sizeof(triangleVertices));
+    memcpy(pVertexDataBegin, cubeVertices, sizeof(cubeVertices));
     uploadBuffer->Unmap(0, nullptr);
+
+    const UINT indicesBufferSize = sizeof(cubeIndices);
+    auto defaultHeapPropsIndices = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+    auto bufferDescIndices = CD3DX12_RESOURCE_DESC::Buffer(indicesBufferSize);
+    g_device->CreateCommittedResource(
+        &defaultHeapPropsIndices,
+        D3D12_HEAP_FLAG_NONE,
+        &bufferDescIndices,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        nullptr,
+        IID_PPV_ARGS(&g_indexBuffer));
+    ComPtr<ID3D12Resource> uploadBufferIndices;
+    auto uploadHeapPropsIndices = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
+    g_device->CreateCommittedResource(
+        &uploadHeapPropsIndices,
+        D3D12_HEAP_FLAG_NONE,
+        &bufferDescIndices,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+        nullptr,
+        IID_PPV_ARGS(&uploadBufferIndices));
+    UINT8* pIndicesDataBegin;
+    CD3DX12_RANGE readRangeIndices(0, 0);
+    uploadBufferIndices->Map(0, &readRangeIndices, reinterpret_cast<void**>(&pIndicesDataBegin));
+    memcpy(pIndicesDataBegin, cubeIndices, sizeof(cubeIndices));
+    uploadBufferIndices->Unmap(0, nullptr);
 
     // Crea un allocator y una lista de comandos solo para esta tarea de inicialización.
     ComPtr<ID3D12CommandAllocator> tempCommandAllocator;
@@ -378,9 +530,14 @@ Vertex triangleVertices[] =
     g_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, tempCommandAllocator.Get(), nullptr, IID_PPV_ARGS(&tempCommandList));
 
     // Graba los comandos de copia y barrera en la lista TEMPORAL.
-    tempCommandList->CopyBufferRegion(g_vertexBuffer.Get(), 0, uploadBuffer.Get(), 0, vertexBufferSize);
-    auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(g_vertexBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-    tempCommandList->ResourceBarrier(1, &barrier);
+    tempCommandList->CopyBufferRegion(g_vertexBuffer.Get(), 0, uploadBuffer.Get(), 0, vertexBufferSize);    
+    tempCommandList->CopyBufferRegion(g_indexBuffer.Get(), 0, uploadBufferIndices.Get(), 0, indicesBufferSize);
+    // Crea un array de barreras
+    D3D12_RESOURCE_BARRIER barriers[2];
+    barriers[0] = CD3DX12_RESOURCE_BARRIER::Transition(g_vertexBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+    barriers[1] = CD3DX12_RESOURCE_BARRIER::Transition(g_indexBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+    // Llama a ResourceBarrier UNA SOLA VEZ con el array
+    tempCommandList->ResourceBarrier(2, barriers);
     // Cierra y ejecuta la lista TEMPORAL.
     tempCommandList->Close();
     ID3D12CommandList* ppCommandLists[] = { tempCommandList.Get() };
@@ -402,6 +559,11 @@ Vertex triangleVertices[] =
     g_vertexBufferView.BufferLocation = g_vertexBuffer->GetGPUVirtualAddress();
     g_vertexBufferView.StrideInBytes = sizeof(Vertex);
     g_vertexBufferView.SizeInBytes = vertexBufferSize;
+
+    g_indexBufferView.BufferLocation = g_indexBuffer->GetGPUVirtualAddress();
+    g_indexBufferView.Format = DXGI_FORMAT_R16_UINT; // Usamos enteros de 16 bits para los índices
+    g_indexBufferView.SizeInBytes = indicesBufferSize;
+
 }
 // --- Fin de la nueva sección ---
 
@@ -411,7 +573,7 @@ Vertex triangleVertices[] =
 
 // El tamaño debe estar alineado a 256 bytes, es un requisito de hardware.
 {
-    const UINT constantBufferSize = (sizeof(XMMATRIX) + 255) & ~255;
+    const UINT constantBufferSize = (sizeof(SceneConstants) + 255) & ~255;
 
     auto heapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
     auto bufferDesc = CD3DX12_RESOURCE_DESC::Buffer(constantBufferSize);
@@ -477,13 +639,16 @@ void Render()
         1280.0f / 720.0f, // Relación de aspecto
         0.1f,             // Plano cercano
         100.0f            // Plano lejano
-    );
+    );    
     // Combinamos las matrices. ¡OJO! Debemos transponerla antes de enviarla.
     // HLSL espera las matrices en formato "column-major" por defecto.
-    XMMATRIX wvpMatrix = worldMatrix * viewMatrix * projMatrix;
-    wvpMatrix = XMMatrixTranspose(wvpMatrix);
+    XMMATRIX wvpMatrix = worldMatrix * viewMatrix * projMatrix;    
+    // En Render()
+    SceneConstants constants;
+    constants.World = XMMatrixTranspose(worldMatrix); // Transponer cada matriz
+    constants.WorldViewProj = XMMatrixTranspose(wvpMatrix);
     // Copiamos la matriz al búfer de constantes que ya está mapeado.
-    memcpy(g_pCbvDataBegin, &wvpMatrix, sizeof(wvpMatrix));
+    memcpy(g_pCbvDataBegin, &constants, sizeof(constants));
     // --- 1. PREPARAR LA LISTA DE COMANDOS ---
     g_commandAllocator->Reset();
     g_commandList->Reset(g_commandAllocator.Get(), g_pipelineState.Get());
@@ -507,15 +672,19 @@ void Render()
     g_commandList->ResourceBarrier(1, &barrierToRT);
 
     CD3DX12_CPU_DESCRIPTOR_HANDLE rtvHandle(g_rtvHeap->GetCPUDescriptorHandleForHeapStart(), g_frameIndex, g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV));
-    g_commandList->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+    CD3DX12_CPU_DESCRIPTOR_HANDLE dsvHandle(g_dsvHeap->GetCPUDescriptorHandleForHeapStart());
+    g_commandList->OMSetRenderTargets(1, &rtvHandle, FALSE, &dsvHandle);
 
+    g_commandList->ClearDepthStencilView(dsvHandle, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
     const float clearColor[] = { 0.0f, 0.2f, 0.4f, 1.0f };
     g_commandList->ClearRenderTargetView(rtvHandle, clearColor, 0, nullptr);
 
     g_commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     g_commandList->IASetVertexBuffers(0, 1, &g_vertexBufferView);
 
-    g_commandList->DrawInstanced(3, 1, 0, 0);
+    g_commandList->IASetIndexBuffer(&g_indexBufferView); // ¡NUEVO! Establecemos el búfer de índices.
+    // Le decimos que dibuje 36 índices.
+    g_commandList->DrawIndexedInstanced(36, 1, 0, 0, 0);
 
     // Transición a PRESENT
     auto barrierToPresent = CD3DX12_RESOURCE_BARRIER::Transition(g_renderTargets[g_frameIndex].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
